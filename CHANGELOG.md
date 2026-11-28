@@ -7,7 +7,7 @@ Mục của mỗi phiên bản được dùng làm nội dung GitHub Release (`.
 
 ### Mới
 - **Cài app lên TV qua Wi-Fi: tự tìm TV trong mạng.** Hộp thoại *Cài app lên TV qua Wi-Fi (gõ địa chỉ IP)* liệt kê TV Android trong mạng kèm IP (dò cổng ADB 5555 trên mạng con của máy tính, cùng mDNS Android TV Remote / Chromecast / Wireless debugging), đánh dấu *sẵn sàng cài* hay *chưa bật gỡ lỗi*; bấm để chọn, chỉ một TV sẵn sàng thì tự điền IP.
-- Hướng dẫn trong app nói rõ: TV không có *Gỡ lỗi không dây* thì chỉ cần bật *Gỡ lỗi USB*, vẫn cài qua Wi-Fi không cần cáp; chỉ gõ IP, không cần `:5555`.
+- Hướng dẫn trong app nói rõ: TV không có *Gỡ lỗi không dây* thì chỉ cần bật *Gỡ lỗi USB*, vẫn cài qua Wi-Fi không cần cáp; chỉ gõ IP, không cần `:5555`. Kèm cách xem IP trên TV: *Cài đặt → Mạng → bấm vào mạng Wi-Fi đang kết nối → Địa chỉ IP*.
 - **Mac: chiếu lên TV có Chromecast built-in**, không cần cài app trên TV (trước đây chỉ có trên Windows). Dùng chung đường chiếu với Windows; đường dự phòng Default Media Receiver trên Mac chưa có tiếng.
 - **Âm thanh: Chỉ trên TV / TV và máy tính / Chỉ máy tính**, giờ có cả trên Mac. *Chỉ trên TV* tạm tắt loa Mac trong lúc cast (ScreenCaptureKit vẫn lấy đủ tiếng), dừng cast là bật lại; *Chỉ máy tính* không gửi tiếng lên TV. Ba lựa chọn thay cho công tắc bật/tắt trên Windows và Mac.
 

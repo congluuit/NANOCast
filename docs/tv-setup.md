@@ -27,7 +27,7 @@ Cần cho mục 3A (nút *Cài app lên TV* trong app máy tính) và 3B (`adb`)
 1. Settings → *System* (hoặc *Device Preferences*) → **About** → bấm **Build** (hoặc *Android TV OS build*) **7 lần** cho đến khi hiện "You are now a developer".
 2. Quay lại → **Developer options** (trong System / Device Preferences).
 3. Bật **USB debugging**. Nếu có **Network debugging** thì bật luôn. TV Android 11+ có thể bật **Wireless debugging** (Gỡ lỗi không dây) thay vào: lần đầu phải ghép nối bằng mã 6 số (mục 3A làm được việc này).
-4. Xem IP của TV: Settings → Network & Internet → tên mạng đang kết nối (hoặc màn hình chờ của app NANOCast hiện IP).
+4. Xem IP của TV: *Cài đặt → Mạng* (hoặc *Mạng & Internet*) → bấm vào mạng Wi-Fi TV đang kết nối → dòng **Địa chỉ IP**. Màn hình chờ của app NANOCast cũng hiện IP.
 
 **Fire TV:** Settings → My Fire TV → About → bấm tên thiết bị 7 lần → Developer Options → bật **ADB debugging** và **Apps from Unknown Sources**.
 
@@ -43,7 +43,7 @@ Cần cho mục 3A (nút *Cài app lên TV* trong app máy tính) và 3B (`adb`)
    - *sẵn sàng cài*: TV đã bật gỡ lỗi (cổng 5555 trả lời). Chỉ có một TV như vậy thì IP được điền sẵn.
    - *chưa bật gỡ lỗi*: TV tìm thấy qua mDNS (dịch vụ Android TV Remote `_androidtvremote2._tcp`, Chromecast `_googlecast._tcp`) nhưng chưa bật gỡ lỗi. Bật xong, danh sách tự cập nhật sau vài giây.
 
-   Bấm vào TV để chọn, hoặc gõ IP tay → **Bắt đầu cài**. Xem IP trên TV: *Cài đặt → Mạng → trạng thái mạng*, hoặc mở app chiếu màn hình có sẵn trên TV (nhiều app hiện IP ngay màn hình chính). Chỉ gõ IP, không cần `:5555`. Gõ dễ dãi cũng nhận: `192,168,1,50` (bàn phím số), có khoảng trắng, có `:5555` hay `http://` ở đầu. App nhớ IP lần trước.
+   Bấm vào TV để chọn, hoặc gõ IP tay → **Bắt đầu cài**. TV không có trong danh sách và không có *Gỡ lỗi không dây* (nên không có màn hình hiện IP và cổng): vào *Cài đặt → Mạng* (hoặc *Mạng & Internet*) → bấm vào mạng Wi-Fi TV đang kết nối → đọc dòng **Địa chỉ IP** rồi gõ vào ô. Chỉ gõ IP, không cần `:5555`. Gõ dễ dãi cũng nhận: `192,168,1,50` (bàn phím số), có khoảng trắng, có `:5555` hay `http://` ở đầu. App nhớ IP lần trước.
 3. TV hỏi *Cho phép gỡ lỗi?* → tick **Luôn cho phép từ máy tính này** → **Cho phép** (trong 90 giây). TV nào hỏi Play Protect thì chọn *Vẫn cài đặt*. Không thấy hộp hỏi: *Tuỳ chọn cho nhà phát triển → Thu hồi uỷ quyền gỡ lỗi USB*, tắt rồi bật lại *Gỡ lỗi USB*, bấm *Thử lại*.
    - TV chỉ bật *Gỡ lỗi không dây* (Android 11+): hộp thoại báo **Ghép nối TV bằng mã** và hiện ô nhập mã. Trên TV vào *Tuỳ chọn cho nhà phát triển → Gỡ lỗi không dây → Ghép nối thiết bị bằng mã ghép nối*, để bảng đó mở, gõ mã 6 số vào ô rồi bấm **Ghép nối và cài**. App tự tìm cổng ghép nối và cổng gỡ lỗi của TV qua mDNS (`_adb-tls-pairing._tcp`, `_adb-tls-connect._tcp`); không tìm thấy thì mở *Nhập địa chỉ thủ công* và gõ "Địa chỉ IP và cổng" TV hiện (trong bảng ghép nối, và ở màn hình Gỡ lỗi không dây). Ghép nối một lần là đủ: lần sau TV nhận ra máy tính, không hỏi mã nữa (TV liệt kê máy là `nanocast@<tên máy>` trong *Thiết bị đã ghép nối*).
 4. App tự làm tiếp: tải APK đúng phiên bản (lưu cache cho TV sau), cài, mở app NANOCast trên TV, rồi **tắt gỡ lỗi** (`adb_enabled = 0`) cho an toàn. Vài giây sau TV hiện lại với nhãn *Nhanh nhất*.
