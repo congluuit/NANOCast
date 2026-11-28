@@ -24,12 +24,14 @@ import java.util.concurrent.atomic.AtomicLong
  * packet (48 kHz stereo) → MediaCodec "audio/opus" → AudioTrack (low-latency, streaming).
  *
  * Everything (socket, decoder, track) lives on one thread, so control messages only flip
- * volatile flags. Latency is kept small and bounded:
- *  - the track's usable buffer is [TRACK_BUFFER_MS]; playback starts once [START_BUFFER_MS]
- *    are queued (API 31+ start threshold; older AudioFlinger waits for a full buffer);
- *  - sound that does not fit (track full, or more than [MAX_BUFFER_MS] queued) is dropped,
- *    so a sender clock running faster than the TV's, or a burst after a stall, never
- *    builds up delay;
+ * volatile flags. Latency is kept as small as the network allows (adaptive jitter buffer):
+ *  - playback starts once [targetMs] are queued; [targetMs] starts at [MIN_TARGET_MS],
+ *    grows by [GROW_MS] after every underrun (up to [MAX_TARGET_MS]) and shrinks by
+ *    [SHRINK_MS] after [SHRINK_AFTER_MS] without one, so a steady wired / good Wi-Fi link
+ *    stays near 60 ms while a jittery one (Wi-Fi bursts, a Mac sending in bursts, a TV whose
+ *    play position moves in coarse steps) gets the room it needs instead of clicking;
+ *  - sound above [targetMs] + [HEADROOM_MS] is dropped, so a sender clock running faster
+ *    than the TV's, or a burst after a stall, never builds up delay;
  *  - after a gap of [GAP_MS] without packets the buffer is refilled from scratch.
  * An empty payload means 20 ms of silence: zeros are written without decoding.
  */
@@ -60,6 +62,11 @@ class AudioPlayer {
     /** Usable AudioTrack buffer actually granted (TRACK_BUFFER_MS requested). */
     @Volatile var trackBufferMs = 0
         private set
+    /** Jitter buffer target: queued before playback starts / resumes. */
+    @Volatile var targetMs = MIN_TARGET_MS
+        private set
+    private var lastUnderrunCount = 0
+    private var lastUnderrunNs = System.nanoTime()
     @Volatile var state = "audio: idle"
         private set
 
@@ -107,8 +114,8 @@ class AudioPlayer {
     }
 
     fun overlayLine(): String = String.format(
-        Locale.US, "%s  buf %d/%d ms  out %d ms  lost %d  late-drop %d  underrun %d  silent %d  [%s]",
-        state, bufferedMs, trackBufferMs, outputLatencyMs, lost.get(), lateDrops.get(), underruns, silentPackets.get(), codecName,
+        Locale.US, "%s  buf %d/%d ms (target %d)  out %d ms  lost %d  late-drop %d  underrun %d  silent %d  [%s]",
+        state, bufferedMs, trackBufferMs, targetMs, outputLatencyMs, lost.get(), lateDrops.get(), underruns, silentPackets.get(), codecName,
     )
 
     // ---------------- audio thread ----------------
@@ -182,15 +189,18 @@ class AudioPlayer {
     private fun onPacket(buf: ByteArray, len: Int, ptsMs: Long) {
         val t = track ?: return
         val queued = updateBuffered()
+        adaptTarget()
         // Only once the track really plays: while filling, AudioFlinger may need a full buffer.
-        if (queued > MAX_BUFFER_MS && t.playbackHeadPosition != 0) {
+        if (queued > targetMs + HEADROOM_MS && t.playbackHeadPosition != 0) {
             lateDrops.incrementAndGet()
             return
         }
         if (playing && queued == 0) {
-            // Underrun (late packets): pause and refill instead of playing packet by packet.
+            // Underrun (late packets): pause and refill to a larger target instead of playing
+            // packet by packet.
             t.pause()
             playing = false
+            grow()
             state = "audio: rebuffering"
         }
         val payload = len - Protocol.AUDIO_HEADER_LEN
@@ -214,7 +224,7 @@ class AudioPlayer {
             }
             drainDecoder()
         }
-        if (!playing && updateBuffered() >= START_BUFFER_MS) {
+        if (!playing && updateBuffered() >= targetMs) {
             t.play()
             playing = true
             state = "audio: on"
@@ -248,6 +258,29 @@ class AudioPlayer {
         val n = t.write(data, size, AudioTrack.WRITE_NON_BLOCKING)
         if (n > 0) framesWritten += n / BYTES_PER_FRAME
         if (n < size) lateDrops.incrementAndGet()
+    }
+
+    /** Larger target after an underrun (ours or one AudioFlinger counted). */
+    private fun grow() {
+        if (targetMs < MAX_TARGET_MS) {
+            targetMs = minOf(MAX_TARGET_MS, targetMs + GROW_MS)
+            Log.i(TAG, "audio underrun: jitter buffer target $targetMs ms")
+        }
+        lastUnderrunNs = System.nanoTime()
+    }
+
+    /** Follows AudioFlinger's underrun count and lets the target shrink back on a calm link. */
+    private fun adaptTarget() {
+        if (underruns > lastUnderrunCount) {
+            lastUnderrunCount = underruns
+            if (playing) grow()
+        }
+        val calmMs = (System.nanoTime() - lastUnderrunNs) / 1_000_000L
+        if (calmMs >= SHRINK_AFTER_MS && targetMs > MIN_TARGET_MS) {
+            targetMs = maxOf(MIN_TARGET_MS, targetMs - SHRINK_MS)
+            lastUnderrunNs = System.nanoTime()
+            Log.i(TAG, "audio calm: jitter buffer target $targetMs ms")
+        }
     }
 
     /** Milliseconds written to the track but not yet played. */
@@ -293,8 +326,9 @@ class AudioPlayer {
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .build()
         val min = AudioTrack.getMinBufferSize(Protocol.AUDIO_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
-        // Room for MAX_BUFFER_MS plus one packet; the track only ever holds what we wrote.
-        val wanted = (MAX_BUFFER_MS + 2 * Protocol.AUDIO_FRAME_MS) * Protocol.AUDIO_SAMPLE_RATE / 1000 * BYTES_PER_FRAME
+        // Room for the largest target plus headroom and one packet; the track only ever holds
+        // what we wrote, so a big buffer adds no delay by itself.
+        val wanted = TRACK_BUFFER_MS * Protocol.AUDIO_SAMPLE_RATE / 1000 * BYTES_PER_FRAME
         val t = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -311,7 +345,7 @@ class AudioPlayer {
         // Usable part of the buffer = the most sound that can ever be queued (latency cap).
         t.setBufferSizeInFrames(TRACK_BUFFER_MS * Protocol.AUDIO_SAMPLE_RATE / 1000)
         if (Build.VERSION.SDK_INT >= 31) {
-            t.setStartThresholdInFrames(START_BUFFER_MS * Protocol.AUDIO_SAMPLE_RATE / 1000)
+            t.setStartThresholdInFrames(MIN_TARGET_MS * Protocol.AUDIO_SAMPLE_RATE / 1000)
         }
         trackBufferMs = t.bufferSizeInFrames * 1000 / Protocol.AUDIO_SAMPLE_RATE
         Log.i(TAG, "AudioTrack: buffer ${t.bufferSizeInFrames}/${t.bufferCapacityInFrames} frames " +
@@ -362,12 +396,16 @@ class AudioPlayer {
     private companion object {
         const val TAG = "NANOCast.Audio"
         const val BYTES_PER_FRAME = 4 // 16-bit stereo
-        /** Queued before playback starts: two packets. */
-        const val START_BUFFER_MS = 40
-        /** Usable AudioTrack buffer: three packets. */
-        const val TRACK_BUFFER_MS = 80
-        /** Above this, new packets are dropped so delay cannot grow. */
-        const val MAX_BUFFER_MS = 100
+        /** Jitter buffer target: smallest (calm link), largest, and the steps between. */
+        const val MIN_TARGET_MS = 60
+        const val MAX_TARGET_MS = 300
+        const val GROW_MS = 40
+        const val SHRINK_MS = 20
+        const val SHRINK_AFTER_MS = 30_000L
+        /** Above target + this, new packets are dropped so delay cannot grow. */
+        const val HEADROOM_MS = 100
+        /** Usable AudioTrack buffer: the largest target, the headroom and one packet. */
+        const val TRACK_BUFFER_MS = MAX_TARGET_MS + HEADROOM_MS + Protocol.AUDIO_FRAME_MS
         /** No packet for this long = stream paused; rebuffer on the next one. */
         const val GAP_MS = 200
         const val SEEK_PREROLL_NS = 80_000_000L

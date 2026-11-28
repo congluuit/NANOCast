@@ -62,6 +62,11 @@ struct TapState {
     failed: u64,
     peak: f32,
     report_at: Option<Instant>,
+    /// `NANOCAST_AUDIO_DUMP=<file>`: what the tap hands on (raw f32 LE stereo 48 kHz), and
+    /// `<file>.times` with one "<ms since start> <frames> <block bytes>" line per buffer.
+    dump: Option<(std::fs::File, std::fs::File, Instant)>,
+    dump_tried: bool,
+    layout_logged: bool,
 }
 
 /// The capture-side end of the audio path; see the module docs.
@@ -166,6 +171,20 @@ unsafe fn convert(sample: &CMSampleBuffer, st: &mut TapState, format: &Mutex<Opt
     if len < want {
         bail!("short audio data block ({len} B for {frames} frames x {channels} ch)");
     }
+    if !st.layout_logged {
+        st.layout_logged = true;
+        debug!("audio block: {frames} frames x {channels} ch, {len} B (packed {want} B), planar {planar}");
+    }
+    if !st.dump_tried {
+        st.dump_tried = true;
+        if let Some(path) = std::env::var_os("NANOCAST_AUDIO_DUMP") {
+            let times = std::path::PathBuf::from(format!("{}.times", path.to_string_lossy()));
+            match (std::fs::File::create(&path), std::fs::File::create(&times)) {
+                (Ok(a), Ok(b)) => st.dump = Some((a, b, Instant::now())),
+                _ => warn!("NANOCAST_AUDIO_DUMP: cannot create {path:?}"),
+            }
+        }
+    }
     let mut raw = vec![0f32; frames * channels];
     let dest = NonNull::new(raw.as_mut_ptr().cast::<std::ffi::c_void>()).context("audio buffer")?;
     let status = block.copy_data_bytes(0, want, dest);
@@ -192,6 +211,12 @@ unsafe fn convert(sample: &CMSampleBuffer, st: &mut TapState, format: &Mutex<Opt
     let mut out = Vec::with_capacity(st.stereo.len() + 16);
     let TapState { resampler, stereo, .. } = st;
     resampler.as_mut().unwrap().process(stereo, &mut out);
+    if let Some((pcm, times, t0)) = st.dump.as_mut() {
+        use std::io::Write as _;
+        let bytes: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let _ = pcm.write_all(&bytes);
+        let _ = writeln!(times, "{} {frames} {len}", t0.elapsed().as_millis());
+    }
     Ok(Some(out))
 }
 

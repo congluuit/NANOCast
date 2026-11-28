@@ -3,15 +3,17 @@
 Mọi thay đổi đáng chú ý của NANOCast. Số phiên bản dùng chung cho app máy tính và app TV (`version` trong `Cargo.toml`, tag `v<version>`).
 Mục của mỗi phiên bản được dùng làm nội dung GitHub Release (`.github/workflows/release.yml`).
 
-## [Unreleased]
+## [0.4.0] - 2026-11-28
 
 ### Mới
 - **Cài app lên TV qua Wi-Fi: tự tìm TV trong mạng.** Hộp thoại *Cài app lên TV qua Wi-Fi (gõ địa chỉ IP)* liệt kê TV Android trong mạng kèm IP (dò cổng ADB 5555 trên mạng con của máy tính, cùng mDNS Android TV Remote / Chromecast / Wireless debugging), đánh dấu *sẵn sàng cài* hay *chưa bật gỡ lỗi*; bấm để chọn, chỉ một TV sẵn sàng thì tự điền IP.
 - Hướng dẫn trong app nói rõ: TV không có *Gỡ lỗi không dây* thì chỉ cần bật *Gỡ lỗi USB*, vẫn cài qua Wi-Fi không cần cáp; chỉ gõ IP, không cần `:5555`.
+- **Mac: chiếu lên TV có Chromecast built-in**, không cần cài app trên TV (trước đây chỉ có trên Windows). Dùng chung đường chiếu với Windows; đường dự phòng Default Media Receiver trên Mac chưa có tiếng.
 - **Âm thanh: Chỉ trên TV / TV và máy tính / Chỉ máy tính**, giờ có cả trên Mac. *Chỉ trên TV* tạm tắt loa Mac trong lúc cast (ScreenCaptureKit vẫn lấy đủ tiếng), dừng cast là bật lại; *Chỉ máy tính* không gửi tiếng lên TV. Ba lựa chọn thay cho công tắc bật/tắt trên Windows và Mac.
 
 ### Sửa
 - **Mac: TV không có tiếng khi cast.** Trên macOS 26, mọi khối âm thanh từ ScreenCaptureKit bị bỏ (lỗi CoreMedia -12737) nên TV chỉ nhận gói im lặng. Giờ NANOCast đọc thẳng dữ liệu âm thanh, tiếng lên TV bình thường.
+- **App TV: tiếng bị rè, nổ lụp bụp.** Bộ đệm tiếng trên TV chỉ 40 đến 100 ms nên gói đến hơi không đều (Wi-Fi, máy gửi theo từng đợt, TV báo vị trí phát theo bước lớn) là tràn hoặc cạn, mỗi lần một tiếng nổ. Giờ bộ đệm tự điều chỉnh: bắt đầu 60 ms, mỗi lần cạn tăng 40 ms (tối đa 300 ms), yên ổn 30 giây thì giảm dần. Thông số trên TV (nút ▼) hiện thêm `target`.
 - Mac: tắt rồi bật lại âm thanh giữa lúc cast giữ đúng số thứ tự gói như Windows.
 - Hộp thoại *Cài app lên TV* cuộn được khi chữ dài hơn cửa sổ.
 
@@ -68,5 +70,7 @@ Bản phát hành đầu tiên.
 - Tạm dừng, màn hình đen, mã 4 số trên TV, tự kết nối lại khi rớt mạng, thông báo lỗi dễ hiểu, hướng dẫn lần đầu, khay hệ thống và phím tắt Ctrl+Shift+P.
 - Bộ cài Windows (không cần admin), bản portable, APK cho TV, `.dmg` universal cho macOS 12.3+ (chưa kiểm chứng).
 
+[0.4.0]: https://github.com/congluuit/NANOCast/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/congluuit/NANOCast/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/congluuit/NANOCast/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/congluuit/NANOCast/releases/tag/v0.1.0
