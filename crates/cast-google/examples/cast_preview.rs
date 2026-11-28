@@ -3,7 +3,7 @@
 //!
 //!     cargo run --release -p nanocast-cast --example cast_preview -- [seconds] [fps] [--no-audio]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
-    eprintln!("Windows only");
+    eprintln!("Windows and macOS only");
 }

@@ -247,13 +247,14 @@ Các bước (để tham khảo):
 
 **Local Network** (macOS 15+): tìm TV qua mDNS và gửi UDP/TCP trong LAN cần quyền Local Network. Info.plist mẫu đã có `NSLocalNetworkUsageDescription` và `NSBonjourServices` (`_nanocast._udp`). Nếu người dùng từ chối, danh sách TV sẽ rỗng và gói tin không đi (lỗi `No route to host` / `EHOSTUNREACH`). Bật lại trong System Settings > Privacy & Security > Local Network.
 
-**Firewall**: sender chỉ gửi ra, không mở cổng nghe, nên firewall của macOS không chặn.
+**Firewall**: cast tới receiver NANOCast chỉ gửi ra, không mở cổng nghe, nên firewall của macOS không chặn. Riêng Chromecast đường A (Default Media Receiver, xem mục 9) mở HTTP cổng TCP 47900 để TV tải hình: nếu Tường lửa macOS bật, cho phép NANOCast nhận kết nối đến.
 
 ## 6. Ghi chú thiết kế
 
 - Khung encoder cố định như Windows: display giữ tỉ lệ thật, tối đa 1080p (Retina 2560×1600 thành 1728×1080). Cửa sổ dùng khung 1920×1080 cố định, SCK co giãn và thêm viền đen, nên đổi cỡ cửa sổ không phải tạo stream mới.
 - `queueDepth` = 3, kênh capture->encoder chứa 1 khung. Nếu SCK giữ lại khung, cùng lắm có 1 khung trong kênh và 1–2 khung trong VideoToolbox. Nếu fps thấp hơn mong đợi mà `frames_dropped` không tăng, thử `QUEUE_DEPTH` = 5 trong `capture.rs`.
 - Âm thanh được tap ngay trong SCStream suốt buổi cast (macOS 13+). `set_audio(false)` chỉ ngắt luồng Opus, nên bật/tắt không phải cấu hình lại stream. `excludesCurrentProcessAudio` = true.
+- *Chỉ trên TV* (`speaker.rs`): tắt tiếng thiết bị ra mặc định qua CoreAudio (`kAudioDevicePropertyMute`, phần tử chính hoặc từng kênh) trong lúc cast có âm thanh, nhớ UID thiết bị để bật lại khi dừng cast, kể cả lần mở sau nếu NANOCast bị tắt ngang. ScreenCaptureKit lấy tiếng trước khi bị tắt tiếng nên TV vẫn nhận đủ (đã đo trên macOS 26). Thiết bị không có mute (một số cổng HDMI/DisplayPort) thì loa Mac vẫn kêu, log ghi lỗi.
 - Màn hình đứng yên thì SCK không gửi khung (giống WGC), và TV giữ hình cuối. Keyframe định kỳ chỉ đến khi có khung mới. Khi có kênh control, TV vào sau sẽ xin keyframe.
 - Nếu encoder lỗi trước khung đầu tiên khi đang ở chế độ low-latency, session thử lại một lần với rate control thường (giống cách Windows thử MFT kế tiếp).
 - Khi `VTCompressionSessionEncodeFrame` báo lỗi đồng bộ, metadata của khung đó bị bỏ lại (leak vài byte) thay vì giải phóng, để tránh double free. Lỗi này kết thúc buổi cast.
@@ -282,4 +283,16 @@ Các bước (để tham khảo):
 1. Chạy `mac_cast` trên Mac mini (Apple Silicon và nếu được thì cả Intel), sửa lỗi lúc chạy, ghi số đo vào `docs/benchmark.md`.
 2. Chạy `installer/macos/build-mac.sh` trên Mac mini (mục 3a), cài `.dmg` trên một Mac Intel và một Mac Apple Silicon, ghi kết quả vào mục 2.
 3. Chuyển `control_link.rs` (đang trùng với Windows) vào `nanocast-core`.
-4. Tuỳ chọn: ký bằng Developer ID + notarize (`codesign --options runtime` + `xcrun notarytool`) để bỏ bước mở lần đầu ở mục 3b. CI đã build `.dmg` (mục 3a).
+4. Chromecast từ Mac: thử trên TV thật (mục 9), rồi thêm AAC (AudioToolbox `AudioConverter`) cho đường A.
+5. Tuỳ chọn: ký bằng Developer ID + notarize (`codesign --options runtime` + `xcrun notarytool`) để bỏ bước mở lần đầu ở mục 3b. CI đã build `.dmg` (mục 3a).
+
+## 9. Cast tới Chromecast có sẵn trong TV
+
+Từ 2026-11-28 các thẻ Chromecast trong GUI cast được từ Mac, giống Windows (chi tiết giao thức ở `docs/google-cast.md`):
+
+- `crates/cast-google` dùng chung `session.rs` cho Windows và macOS. Trên Mac, `video_mac.rs` lấy hình từ `nanocast_mac::capture` (ScreenCaptureKit, NV12 scale sẵn trên GPU) và mã hoá bằng `nanocast_mac::vt_encoder::VtEncoder`; tiếng hệ thống đi qua `nanocast_mac::audio::AudioTap` của cùng SCStream (macOS 13+), nay có `connect`/`disconnect` công khai để đồng hồ âm thanh của Cast đọc.
+- Đường B (Cast Streaming, mặc định): H.264 + Opus, như Windows. Đường A (Default Media Receiver, dự phòng): hình H.264 trong fMP4, **chưa có tiếng** vì chưa nối AAC của AudioToolbox.
+- Kích thước tối đa 1920×1080 giữ tỉ lệ (Retina 2880×1800 thành 1728×1080). GUI gửi tối đa 30 khung/s; nếu gọi API với 60 khung/s mà TV từ chối, phiên tự thử lại ở 30 khung/s.
+- Màn hình đứng yên: gửi lại khung cuối mỗi 250 ms để TV giữ nhịp.
+- Cần quyền Ghi màn hình (như mục 5) và quyền Local Network để thấy TV (`_googlecast._tcp` đã có trong `NSBonjourServices`).
+- Chưa kiểm chứng trên TV thật từ Mac. Thử bằng `cargo run --release -p nanocast-cast --example cast_tv -- "Tên TV" 60 --fps=30` từ một terminal đã có quyền Ghi màn hình.

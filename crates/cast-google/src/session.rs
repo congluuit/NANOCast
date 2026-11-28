@@ -1,10 +1,14 @@
-//! Windows implementation of `CastSession`: connects the Cast channel, picks the path
-//! (Cast Streaming mirroring first, the Default Media Receiver + live fMP4 as fallback)
-//! and runs capture -> encoder -> path on a background thread.
+//! `CastSession` on Windows and macOS: connects the Cast channel, picks the path (Cast
+//! Streaming mirroring first, the Default Media Receiver + live fMP4 as fallback) and runs
+//! capture -> encoder -> path on a background thread. The platform parts are `video`
+//! (picture + H.264), `sound` (system sound on the wall clock) and `aac`.
 //!
-//! Threads: `cast-google` (capture + H.264, owns Media Foundation), `cast-sound` (WASAPI
-//! loopback -> AAC or Opus on the wall clock), `cast-monitor` (device messages, media
-//! status polling, delay estimate), plus the channel / HTTP / RTP helpers.
+//! Threads: `cast-google` (capture + H.264; owns Media Foundation on Windows,
+//! ScreenCaptureKit + VideoToolbox on macOS), `cast-sound` (system sound -> AAC or Opus on
+//! the wall clock), `cast-monitor` (device messages, media status polling, delay
+//! estimate), plus the channel / HTTP / RTP helpers.
+//!
+//! macOS has no AAC encoder wired up yet, so path A runs without a sound track there.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -14,25 +18,31 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
 use log::{info, warn};
-use nanocast_win::mf_encoder::MfRuntime;
 use serde_json::json;
 
-use crate::aac::{self, AacEncoder};
+use crate::aac;
+#[cfg(windows)]
+use crate::aac::AacEncoder;
 use crate::channel::{Channel, Events, ReceiverApp, NS_CONNECTION, NS_MEDIA, NS_RECEIVER};
-use crate::fmp4::{self, AudioParams, Sample, VideoParams, AUDIO_TRACK, VIDEO_TIMESCALE, VIDEO_TRACK};
+#[cfg(windows)]
+use crate::fmp4::AUDIO_TRACK;
+use crate::fmp4::{self, AudioParams, Sample, VideoParams, VIDEO_TIMESCALE, VIDEO_TRACK};
 use crate::http::{Chunk, LiveServer, STREAM_PATH};
 use crate::mirror::{self, MirrorSender, OfferParams, StreamKeys, StreamTx, MIRROR_APP_ID};
-use crate::sound::{SoundClock, RATE};
+use crate::sound::{self, SoundClock, RATE};
 use crate::video::{self, VideoCtl, VideoFrame};
 use crate::{CastConfig, CastDevice, CastMode, CastStats, SourceSpec};
 
 pub const MEDIA_APP_ID: &str = "CC1AD845";
-/// Fixed so a Windows firewall rule can name it; another free port is used when taken.
+/// Fixed so a firewall rule can name it; another free port is used when taken.
 pub const HTTP_PORT: u16 = 47900;
 /// AAC frames per audio fragment (~64 ms).
+#[cfg(windows)]
 const AAC_PER_FRAGMENT: usize = 3;
 /// Keyframe at least this often on the media path (players start / recover at one).
 const MEDIA_KEYFRAME_EVERY: Duration = Duration::from_secs(1);
+/// Frame rate of the second mirroring attempt (Chrome mirrors at 30 fps).
+const MIRROR_SAFE_FPS: u32 = 30;
 /// Mirroring is given up when the TV sends no RTCP within this time after the ANSWER.
 const MIRROR_FIRST_RTCP: Duration = Duration::from_secs(5);
 
@@ -78,7 +88,7 @@ fn new_shared(cfg: &CastConfig) -> Arc<Shared> {
         // NANOCAST_CAST_MUTE=1: start with the sound track silent (testing on speakers).
         audio: Arc::new(AtomicBool::new(cfg.audio && std::env::var("NANOCAST_CAST_MUTE").map_or(true, |v| v != "1"))),
         stats: Mutex::new(CastStats { message: "Đang kết nối TV…".into(), ..Default::default() }),
-        video: VideoCtl::default(),
+        video: VideoCtl::new(),
         media_delay_ms: AtomicU32::new(0),
         frames: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
@@ -96,17 +106,29 @@ impl Session {
 
         let mut note = None;
         if forced != Some(CastMode::MediaReceiver) {
-            match start_mirroring(&shared, &channel, &events, &cfg, &source) {
-                Ok((app, threads)) => {
-                    let mut s = Self { shared, channel: Some(channel), app: Some(app), threads };
-                    s.spawn_monitor(events, CastMode::Mirroring, None);
-                    return Ok(s);
-                }
-                Err(e) if forced == Some(CastMode::Mirroring) || channel.is_closed() => return Err(e),
-                Err(e) => {
-                    warn!("mirroring unavailable, falling back to the Default Media Receiver: {e:#}");
-                    note = Some(format!("{e:#}"));
-                    shared.stop.store(false, Ordering::Relaxed);
+            // Never verified on every TV: one that refuses more than 30 fps gets a second
+            // OFFER at 30 fps before falling back to the media path.
+            let mut tries = vec![cfg.clone()];
+            if cfg.fps > MIRROR_SAFE_FPS {
+                tries.push(CastConfig { fps: MIRROR_SAFE_FPS, ..cfg.clone() });
+            }
+            for (i, try_cfg) in tries.iter().enumerate() {
+                match start_mirroring(&shared, &channel, &events, try_cfg, &source) {
+                    Ok((app, threads)) => {
+                        let mut s = Self { shared, channel: Some(channel), app: Some(app), threads };
+                        s.spawn_monitor(events, CastMode::Mirroring, None);
+                        return Ok(s);
+                    }
+                    Err(e) if forced == Some(CastMode::Mirroring) && i + 1 == tries.len() || channel.is_closed() => return Err(e),
+                    Err(e) => {
+                        shared.stop.store(false, Ordering::Relaxed);
+                        if i + 1 < tries.len() {
+                            warn!("mirroring at {} fps failed ({e:#}); retrying at {MIRROR_SAFE_FPS} fps", try_cfg.fps);
+                        } else {
+                            warn!("mirroring unavailable, falling back to the Default Media Receiver: {e:#}");
+                            note = Some(format!("{e:#}"));
+                        }
+                    }
                 }
             }
         }
@@ -189,7 +211,7 @@ fn spawn_video(
     Ok(std::thread::Builder::new().name("cast-google".into()).spawn(move || {
         let mut window = (Instant::now(), 0u64, 0u64, 0u64);
         let r = (|| -> Result<()> {
-            let _rt = MfRuntime::init()?;
+            let _rt = video::runtime()?;
             video::run(&source, &cfg, gop, t0, &shared.video, |f| {
                 on_frame(&f);
                 *shared.last_frame.lock().unwrap() = (f.pts_us, Some(f.captured));
@@ -286,6 +308,7 @@ fn start_mirroring(
                 t0,
                 nanocast_core::protocol::AUDIO_FRAME_SAMPLES,
                 shared.audio.clone(),
+                sound::input(&shared.video),
                 Box::new(move || {
                     let mut enc = nanocast_core::audio::OpusEncoder::new(128_000, 5)?;
                     let mut out = vec![0u8; 1500];
@@ -404,6 +427,7 @@ impl Muxer {
         self.server.push(Chunk { data: Arc::new(frag), keyframe: f.keyframe, pts_us: f.pts_us });
     }
 
+    #[cfg(windows)]
     fn audio(&self, frames: &[Vec<u8>], first_pos: u64) {
         let samples: Vec<Sample> = frames.iter().map(|d| Sample { data: d, duration: aac::FRAME_SAMPLES as u32, keyframe: true }).collect();
         let frag = fmp4::fragment(self.next_seq(), AUDIO_TRACK, first_pos, &samples);
@@ -431,20 +455,24 @@ fn media_pipeline(shared: &Arc<Shared>, cfg: &CastConfig, source: &SourceSpec, p
     });
     let fps = cfg.fps.clamp(1, 60);
     let t0 = Instant::now();
-    let muxer = Arc::new(Muxer { server: server.clone(), seq: AtomicU32::new(0), audio: cfg.audio, fps, last_key: Mutex::new(None) });
+    // macOS: no AAC encoder yet, so no sound track on this path.
+    let with_sound = cfg.audio && cfg!(windows);
+    let muxer = Arc::new(Muxer { server: server.clone(), seq: AtomicU32::new(0), audio: with_sound, fps, last_key: Mutex::new(None) });
     let mut threads = Vec::new();
     {
         let (muxer, shared2) = (muxer.clone(), shared.clone());
         threads.push(spawn_video(shared, cfg, source, fps, t0, CastMode::MediaReceiver, move |f| muxer.video(f, &shared2.video))?);
     }
-    if cfg.audio {
+    #[cfg(windows)]
+    if with_sound {
         let muxer = muxer.clone();
         let clock = SoundClock::start(
             t0,
             aac::FRAME_SAMPLES,
             shared.audio.clone(),
+            sound::input(&shared.video),
             Box::new(move || {
-                let rt = MfRuntime::init()?;
+                let rt = video::runtime()?;
                 let mut enc = AacEncoder::new()?;
                 let mut first: Option<u64> = None;
                 let mut out_frames = 0u64;
@@ -524,8 +552,14 @@ fn start_media(
         stop_threads(shared, &mut threads);
         ch.stop_app(&app.session_id);
         if server.requests.load(Ordering::Relaxed) == 0 {
+            #[cfg(windows)]
             bail!(
                 "TV không tải được hình từ máy tính ({why}). Hãy đặt Wi-Fi của máy tính là mạng Riêng tư (Private) và bấm \"Cho phép\" NANOCast khi Tường lửa Windows hỏi (cổng TCP {})",
+                server.port
+            );
+            #[cfg(target_os = "macos")]
+            bail!(
+                "TV không tải được hình từ máy Mac ({why}). Nếu Tường lửa của macOS đang bật, hãy cho phép NANOCast nhận kết nối đến (Cài đặt hệ thống > Mạng > Tường lửa, cổng TCP {})",
                 server.port
             );
         }
@@ -535,6 +569,9 @@ fn start_media(
     s.connected = true;
     s.mode = Some(CastMode::MediaReceiver);
     s.message = format!("Đang phát qua trình phát Cast của TV ({url}); trễ khoảng 1–3 s");
+    if cfg.audio && cfg!(not(windows)) {
+        s.message.push_str("; chế độ này chưa có tiếng trên máy Mac");
+    }
     drop(s);
     Ok((app, threads, server))
 }

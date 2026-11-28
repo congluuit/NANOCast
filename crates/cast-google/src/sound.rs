@@ -1,8 +1,9 @@
-//! System sound for Google Cast: WASAPI loopback (cpal) -> stereo 48 kHz f32, handed out
-//! in fixed blocks on the wall clock (1024 samples for AAC, 960 for Opus).
+//! System sound for Google Cast -> stereo 48 kHz f32, handed out in fixed blocks on the
+//! wall clock (1024 samples for AAC, 960 for Opus). The source is WASAPI loopback (cpal)
+//! on Windows and the ScreenCaptureKit audio tap of the picture stream on macOS.
 //!
 //! The clock thread, not the sound card, decides when a block is due: the stream timeline
-//! never stalls when nothing plays (loopback then delivers nothing) and sound / picture
+//! never stalls when nothing plays (loopback / ScreenCaptureKit then deliver nothing) and sound / picture
 //! share one clock. Missing samples are filled with silence, extra ones (device clock
 //! drift) are dropped once more than `MAX_QUEUE_MS` is waiting. Muted = silence blocks.
 
@@ -12,11 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context as _, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, SizedSample};
-use log::{info, warn};
-use nanocast_core::audio::{to_stereo, Resampler};
+use anyhow::Result;
+use log::warn;
+
+use crate::frame::VideoCtl;
+#[cfg(target_os = "macos")]
+use mac::open_capture;
+#[cfg(windows)]
+use win::open_capture;
 
 pub const RATE: u32 = 48_000;
 const MAX_QUEUE_MS: usize = 120;
@@ -27,6 +31,21 @@ pub type OnBlock = Box<dyn FnMut(&[f32], u64) -> Result<()>>;
 /// live on the thread that uses them).
 pub type MakeOnBlock = Box<dyn FnOnce() -> Result<OnBlock> + Send>;
 
+/// Where the sound comes from: nothing to pass on Windows (the default output device is
+/// opened on the sound thread); the picture stream's audio tap on macOS.
+#[cfg(windows)]
+pub type Input = ();
+#[cfg(target_os = "macos")]
+pub type Input = Option<Arc<nanocast_mac::audio::AudioTap>>;
+
+/// The sound input of a session.
+pub fn input(video: &VideoCtl) -> Input {
+    #[cfg(windows)]
+    let _ = video;
+    #[cfg(target_os = "macos")]
+    return video.audio_tap.clone();
+}
+
 pub struct SoundClock {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -34,7 +53,7 @@ pub struct SoundClock {
 
 impl SoundClock {
     /// Starts at the next block boundary after now; blocks are numbered from `t0`.
-    pub fn start(t0: Instant, block: usize, enabled: Arc<AtomicBool>, make: MakeOnBlock) -> Self {
+    pub fn start(t0: Instant, block: usize, enabled: Arc<AtomicBool>, input: Input, make: MakeOnBlock) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
         let thread = {
@@ -52,7 +71,7 @@ impl SoundClock {
                     };
                     let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
                     // The device may be missing: then the track carries silence.
-                    let stream = match open_loopback(queue.clone()) {
+                    let stream = match open_capture(queue.clone(), input) {
                         Ok(s) => Some(s),
                         Err(e) => {
                             warn!("sound capture unavailable: {e:#}");
@@ -113,56 +132,106 @@ impl Drop for SoundClock {
     }
 }
 
-fn open_loopback(queue: Arc<Mutex<VecDeque<f32>>>) -> Result<cpal::Stream> {
-    let host = cpal::default_host();
-    let device = host.default_output_device().ok_or_else(|| anyhow!("không có thiết bị phát âm thanh"))?;
-    let supported = device.default_output_config().context("output device format")?;
-    let format = supported.sample_format();
-    let config = supported.config();
-    let (rate, channels) = (config.sample_rate, config.channels as usize);
-    info!("cast sound loopback: {rate} Hz {channels} ch {format}");
-    let mut resampler = Resampler::new(rate, RATE);
-    let mut stereo = Vec::new();
-    let convert = move |input: &[f32], out: &mut Vec<f32>| {
-        stereo.clear();
-        to_stereo(input, channels, &mut stereo);
-        resampler.process(&stereo, out);
-    };
-    let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, &config, queue, convert),
-        SampleFormat::I16 => build::<i16>(&device, &config, queue, convert),
-        SampleFormat::I32 => build::<i32>(&device, &config, queue, convert),
-        SampleFormat::U16 => build::<u16>(&device, &config, queue, convert),
-        other => bail!("unsupported loopback sample format {other}"),
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use anyhow::{anyhow, bail, Context as _};
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{SampleFormat, SizedSample};
+    use log::info;
+    use nanocast_core::audio::{to_stereo, Resampler};
+
+    pub fn open_capture(queue: Arc<Mutex<VecDeque<f32>>>, _input: Input) -> Result<cpal::Stream> {
+        open_loopback(queue)
     }
-    .context("open WASAPI loopback")?;
-    stream.play().context("start WASAPI loopback")?;
-    Ok(stream)
+
+    fn open_loopback(queue: Arc<Mutex<VecDeque<f32>>>) -> Result<cpal::Stream> {
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or_else(|| anyhow!("không có thiết bị phát âm thanh"))?;
+        let supported = device.default_output_config().context("output device format")?;
+        let format = supported.sample_format();
+        let config = supported.config();
+        let (rate, channels) = (config.sample_rate, config.channels as usize);
+        info!("cast sound loopback: {rate} Hz {channels} ch {format}");
+        let mut resampler = Resampler::new(rate, RATE);
+        let mut stereo = Vec::new();
+        let convert = move |input: &[f32], out: &mut Vec<f32>| {
+            stereo.clear();
+            to_stereo(input, channels, &mut stereo);
+            resampler.process(&stereo, out);
+        };
+        let stream = match format {
+            SampleFormat::F32 => build::<f32>(&device, &config, queue, convert),
+            SampleFormat::I16 => build::<i16>(&device, &config, queue, convert),
+            SampleFormat::I32 => build::<i32>(&device, &config, queue, convert),
+            SampleFormat::U16 => build::<u16>(&device, &config, queue, convert),
+            other => bail!("unsupported loopback sample format {other}"),
+        }
+        .context("open WASAPI loopback")?;
+        stream.play().context("start WASAPI loopback")?;
+        Ok(stream)
+    }
+
+    fn build<T>(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        queue: Arc<Mutex<VecDeque<f32>>>,
+        mut convert: impl FnMut(&[f32], &mut Vec<f32>) + Send + 'static,
+    ) -> Result<cpal::Stream>
+    where
+        T: SizedSample + Send + 'static,
+        f32: cpal::FromSample<T>,
+    {
+        let mut float = Vec::new();
+        let mut out = Vec::new();
+        let stream = device.build_input_stream::<T, _, _>(
+            *config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                float.clear();
+                float.extend(data.iter().map(|s| s.to_sample::<f32>()));
+                out.clear();
+                convert(&float, &mut out);
+                queue.lock().unwrap().extend(out.iter().copied());
+            },
+            |e: cpal::Error| warn!("sound stream error: {e}"),
+            Some(Duration::from_secs(2)),
+        )?;
+        Ok(stream)
+    }
 }
 
-fn build<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    queue: Arc<Mutex<VecDeque<f32>>>,
-    mut convert: impl FnMut(&[f32], &mut Vec<f32>) + Send + 'static,
-) -> Result<cpal::Stream>
-where
-    T: SizedSample + Send + 'static,
-    f32: cpal::FromSample<T>,
-{
-    let mut float = Vec::new();
-    let mut out = Vec::new();
-    let stream = device.build_input_stream::<T, _, _>(
-        *config,
-        move |data: &[T], _: &cpal::InputCallbackInfo| {
-            float.clear();
-            float.extend(data.iter().map(|s| s.to_sample::<f32>()));
-            out.clear();
-            convert(&float, &mut out);
-            queue.lock().unwrap().extend(out.iter().copied());
-        },
-        |e: cpal::Error| warn!("sound stream error: {e}"),
-        Some(Duration::from_secs(2)),
-    )?;
-    Ok(stream)
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use anyhow::anyhow;
+    use nanocast_mac::audio::AudioTap;
+    use std::sync::mpsc::sync_channel;
+
+    /// The tap delivers stereo 48 kHz f32 already (`nanocast_mac::audio`); a small thread
+    /// moves it into the clock's queue until the tap is disconnected.
+    pub struct TapCapture {
+        tap: Arc<AudioTap>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for TapCapture {
+        fn drop(&mut self) {
+            self.tap.disconnect();
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    pub fn open_capture(queue: Arc<Mutex<VecDeque<f32>>>, input: Input) -> Result<TapCapture> {
+        let tap = input.ok_or_else(|| anyhow!("cần macOS 13 trở lên để gửi âm thanh của máy"))?;
+        let (tx, rx) = sync_channel::<Vec<f32>>(32);
+        tap.connect(tx);
+        let thread = std::thread::Builder::new().name("cast-sound-tap".into()).spawn(move || {
+            for chunk in rx {
+                queue.lock().unwrap().extend(chunk);
+            }
+        })?;
+        Ok(TapCapture { tap, thread: Some(thread) })
+    }
 }

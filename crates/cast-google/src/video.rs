@@ -14,7 +14,7 @@ use nanocast_core::protocol::VideoCodec;
 use nanocast_win::capture::{self, CaptureCounters, CaptureFlags, CapturedFrame, Pixels, Source, MODE_CPU, MODE_GPU, MODE_WAIT};
 use nanocast_win::convert::fit_size;
 use nanocast_win::gpu::{device_manager, GpuFrame};
-use nanocast_win::mf_encoder::{EncodedFrame, EncoderConfig, MfEncoder};
+use nanocast_win::mf_encoder::{EncodedFrame, EncoderConfig, MfEncoder, MfRuntime};
 use nanocast_win::sources;
 
 use crate::{CastConfig, SourceSpec};
@@ -23,21 +23,11 @@ use crate::{CastConfig, SourceSpec};
 /// Cast receiver keep a steady clock.
 const REPEAT_AFTER: Duration = Duration::from_millis(250);
 
-pub struct VideoFrame {
-    /// Annex B access unit.
-    pub data: Vec<u8>,
-    pub keyframe: bool,
-    /// Capture time since the session's `t0`.
-    pub pts_us: u64,
-    pub captured: Instant,
-}
+pub use crate::frame::{VideoCtl, VideoFrame};
 
-#[derive(Default)]
-pub struct VideoCtl {
-    pub stop: AtomicBool,
-    pub want_keyframe: AtomicBool,
-    /// Size actually encoded, set once the encoder is open (w << 32 | h).
-    pub size: AtomicU64,
+/// Media Foundation (COM) on the calling thread, for the encoder.
+pub fn runtime() -> Result<MfRuntime> {
+    MfRuntime::init()
 }
 
 /// `SourceSpec` -> nanocast-win `Source`: monitor 0 = primary, n = one-based index as in

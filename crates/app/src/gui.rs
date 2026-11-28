@@ -37,6 +37,7 @@ use crate::config::ConvertPref;
 use crate::config::{Config, LastTv, Quality};
 use crate::i18n::{fill, Lang, Tr};
 use crate::tray::{self, LiveSlot, Tray};
+use crate::tv_finder::{self, FoundTv};
 use crate::tv_install::{self, Problem, Step};
 use crate::update::{self, Updater};
 use crate::widgets::{self as w, Icon, Kind, Tone};
@@ -224,6 +225,8 @@ struct InstallDialog {
     code: String,
     pair_at: String,
     connect_at: String,
+    /// Looks for Android TVs on the LAN while the address is typed in and nothing runs.
+    finder: Option<tv_finder::Finder>,
 }
 
 /// A message on step 1 / 2: what happened and what to do; technical text under Details.
@@ -272,6 +275,8 @@ struct NanoApp {
     pins: HashMap<String, String>,
     pin_dialog: Option<PinDialog>,
     install: Option<InstallDialog>,
+    /// Window height in points, so dialogs taller than the window can scroll.
+    window_h: f32,
     /// "Cast again when the app opens": waiting for the last TV until then.
     recast_until: Option<Instant>,
     /// macOS: Screen Recording permission (always true elsewhere).
@@ -345,6 +350,7 @@ impl NanoApp {
             pins: HashMap::new(),
             pin_dialog: None,
             install: None,
+            window_h: 600.0,
             recast_until: None,
             can_capture: screen_permission(),
             cast: None,
@@ -480,10 +486,10 @@ impl NanoApp {
         let m = self.monitors.get(self.monitor);
         let index = m.map(|m| m.index).unwrap_or(1);
         let label = if self.monitors.len() > 1 { fill(t.display_n, &[&index]) } else { t.whole_screen.to_string() };
-        // Google Cast counts monitors from 0 = primary.
+        // Google Cast: 0 = primary, otherwise the same one-based `MonitorInfo::index`.
         let gc_index = match m {
             Some(m) if m.primary => 0,
-            Some(m) => 1 + self.monitors.iter().filter(|o| !o.primary && o.index < m.index).count(),
+            Some(m) => m.index,
             None => 0,
         };
         Pick {
@@ -809,10 +815,10 @@ impl NanoApp {
         }
     }
 
-    /// "TV only" sound (Windows): mutes the PC's speakers while a cast sends sound and unmutes
+    /// "TV only" sound (Windows, macOS): mutes the computer's speakers while a cast sends sound and unmutes
     /// them once it ends, sound goes off or "TV and computer" is chosen. Loopback capture is
     /// not affected by the mute, so the TV keeps getting the sound.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn follow_speakers(&mut self) {
         let want = self.casting() && self.config.audio && !self.config.sound_on_pc;
         if want == self.speakers_held {
@@ -829,11 +835,11 @@ impl NanoApp {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn follow_speakers(&mut self) {}
 
     /// Unmutes what `follow_speakers` muted (nothing when the user had muted it already).
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn restore_speakers(&mut self) {
         if let Some(id) = self.config.muted_speakers.take() {
             if let Err(e) = platform::speaker::unmute(&id) {
@@ -842,7 +848,7 @@ impl NanoApp {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn restore_speakers(&mut self) {}
 
     fn show_window_again(&mut self) {
@@ -1044,7 +1050,8 @@ impl NanoApp {
     }
 
     fn open_install(&mut self, name: Option<String>, ip: String) {
-        self.install = Some(InstallDialog { name, ip, job: None, code: String::new(), pair_at: String::new(), connect_at: String::new() });
+        let finder = name.is_none().then(tv_finder::Finder::start);
+        self.install = Some(InstallDialog { name, ip, job: None, code: String::new(), pair_at: String::new(), connect_at: String::new(), finder });
     }
 
     /// Installing on a TV that is not in the list: its address is typed (last one filled in).
@@ -1168,6 +1175,8 @@ impl NanoApp {
                         ui.label(RichText::new(t.sound).font(w::bold(17.0)));
                         let sub = if !audio_ok {
                             t.audio_mac13
+                        } else if SPEAKER_CHOICE && !on {
+                            t.sound_pc_only_sub
                         } else if on && SPEAKER_CHOICE {
                             if self.config.sound_on_pc {
                                 t.sound_both_sub
@@ -1181,17 +1190,27 @@ impl NanoApp {
                         };
                         ui.label(RichText::new(sub).color(p.weak));
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut v = self.config.audio && audio_ok;
-                        if w::switch(ui, &mut v, audio_ok).changed() {
-                            self.set_audio(v);
-                        }
-                    });
+                    if !SPEAKER_CHOICE || !audio_ok {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut v = self.config.audio && audio_ok;
+                            if w::switch(ui, &mut v, audio_ok).changed() {
+                                self.set_audio(v);
+                            }
+                        });
+                    }
                 });
-                if SPEAKER_CHOICE && self.config.audio && audio_ok {
+                if SPEAKER_CHOICE && audio_ok {
+                    // Where the sound plays: TV only (computer muted), both, or computer only
+                    // (nothing sent to the TV).
                     ui.add_space(8.0);
-                    if let Some(i) = w::choice(ui, usize::from(self.config.sound_on_pc), &[t.sound_tv_only, t.sound_both]) {
-                        self.config.sound_on_pc = i == 1;
+                    let selected = if !self.config.audio { 2 } else { usize::from(self.config.sound_on_pc) };
+                    if let Some(i) = w::choice(ui, selected, &[t.sound_tv_only, t.sound_both, t.sound_pc_only]) {
+                        if i < 2 {
+                            self.config.sound_on_pc = i == 1;
+                        }
+                        if (i < 2) != self.config.audio {
+                            self.set_audio(i < 2);
+                        }
                     }
                 }
             });
@@ -1673,87 +1692,107 @@ impl NanoApp {
             return;
         };
         let state = dialog.job.as_ref().map(|j| j.state());
+        let running = dialog.job.as_ref().is_some_and(|j| j.running());
+        // The finder rests while installing (no probes on the TV's ADB port meanwhile).
+        if running {
+            dialog.finder = None;
+        } else if dialog.name.is_none() && dialog.finder.is_none() {
+            dialog.finder = Some(tv_finder::Finder::start());
+        }
+        let found = dialog.finder.as_ref().map(|f| f.tvs()).unwrap_or_default();
+        // Nothing typed and one TV ready to install: that is the one.
+        if dialog.ip.trim().is_empty() {
+            if let [only] = found.iter().filter(|f| f.adb).collect::<Vec<_>>()[..] {
+                dialog.ip = only.ip.to_string();
+            }
+        }
         let mut start = false;
         let mut close = false;
         // Asking for the pairing code: the next start pairs first.
         let mut pair = false;
+        // Title, modal margins and some room around the dialog.
+        let max_h = (self.window_h - 140.0).max(160.0);
         let modal = egui::Modal::new(egui::Id::unique("install-dialog")).show(ctx, |ui| {
             let p = w::pal(ui);
             ui.set_width(420.0);
-            ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
                 w::icon(ui, Icon::Download, 26.0, p.accent);
                 ui.label(RichText::new(t.inst_title).font(w::bold(22.0)));
             });
-            let Some(state) = &state else {
-                let ready = match &dialog.name {
-                    Some(name) => {
-                        ui.add(egui::Label::new(fill(t.inst_intro, &[name])).wrap());
-                        ui_how_to_enable(ui, t);
-                        true
-                    }
-                    None => {
-                        ui.add(egui::Label::new(t.inst_intro_ip).wrap());
-                        ui_how_to_enable(ui, t);
-                        ui_tv_ip(ui, t, &mut dialog.ip)
-                    }
-                };
-                ui.add(egui::Label::new(RichText::new(t.inst_note).small().color(p.weak)).wrap());
-                ui.horizontal(|ui| {
-                    start = w::big_button(ui, Icon::Download, t.inst_start, None, Kind::Primary, vec2(200.0, 44.0), ready).clicked();
-                    close = w::big_button(ui, Icon::Back, t.cancel, None, Kind::Normal, vec2(150.0, 44.0), true).clicked();
-                });
-                return;
-            };
-            let failed = state.result.as_ref().and_then(|r| r.as_ref().err());
-            for step in Step::ALL {
-                ui_install_step(ui, t, step, state, failed.map(|f| f.step));
-            }
-            match &state.result {
-                None => {
-                    if state.step == Step::Allow {
-                        w::banner(ui, Tone::Accent, Icon::Tv, t.inst_look_tv, &[]);
-                    } else if state.step == Step::Install {
-                        ui.add(egui::Label::new(RichText::new(t.inst_protect).small().color(p.weak)).wrap());
-                    }
-                    close = w::big_button(ui, Icon::Back, t.cancel, None, Kind::Normal, vec2(150.0, 44.0), true).clicked();
-                }
-                Some(Ok(adb_off)) => {
-                    let mut lines = vec![t.inst_done];
-                    if !adb_off {
-                        lines.push(t.inst_adb_on);
-                    }
-                    w::banner(ui, Tone::Good, Icon::Check, t.inst_done_title, &lines);
-                    close = w::big_button(ui, Icon::Check, t.inst_finish, None, Kind::Primary, vec2(150.0, 44.0), true).clicked();
-                }
-                Some(Err(f)) => {
-                    let (title, lines) = install_problem(f.problem, t);
-                    let tone = if f.problem == Problem::NeedsPairing { Tone::Accent } else { Tone::Bad };
-                    w::banner(ui, tone, if tone == Tone::Bad { Icon::Warn } else { Icon::Lock }, title, &lines);
-                    pair = matches!(f.problem, Problem::NeedsPairing | Problem::WrongCode | Problem::NoPairPort);
-                    let mut ready = true;
-                    if f.problem == Problem::NoAdb {
-                        ui_how_to_enable(ui, t);
-                    } else if pair {
-                        ready = ui_pairing(ui, t, dialog, f.problem == Problem::NoPairPort);
-                    } else if f.problem == Problem::NoConnectPort {
-                        let tv = tv_install::parse_tv_ip(&dialog.ip).unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
-                        ready = ui_address(ui, t, t.inst_connect_at, &mut dialog.connect_at, tv) && !dialog.connect_at.trim().is_empty();
-                    }
-                    if dialog.name.is_none() && matches!(f.problem, Problem::NoAdb | Problem::NeedsPairing | Problem::NoPairPort) {
-                        // A wrong address looks like debugging being off: let it be fixed here.
-                        ready &= ui_tv_ip(ui, t, &mut dialog.ip);
-                    }
-                    egui::CollapsingHeader::new(RichText::new(t.details).small()).id_salt("install-detail").show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&f.detail).monospace()).wrap());
-                    });
+            // Long instructions on a small window: the rest scrolls, the title stays.
+            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                ui.set_width(ui.available_width() - 8.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let Some(state) = &state else {
+                    let ready = match &dialog.name {
+                        Some(name) => {
+                            ui.add(egui::Label::new(fill(t.inst_intro, &[name])).wrap());
+                            ui_how_to_enable(ui, t);
+                            true
+                        }
+                        None => {
+                            ui.add(egui::Label::new(t.inst_intro_ip).wrap());
+                            ui_how_to_enable(ui, t);
+                            ui_tv_ip(ui, t, &mut dialog.ip, Some(&found))
+                        }
+                    };
+                    ui.add(egui::Label::new(RichText::new(t.inst_note).small().color(p.weak)).wrap());
                     ui.horizontal(|ui| {
-                        let (icon, label) = if pair { (Icon::Lock, t.inst_pair_start) } else { (Icon::Refresh, t.inst_retry) };
-                        start = w::big_button(ui, icon, label, None, Kind::Primary, vec2(190.0, 44.0), ready).clicked();
-                        close = w::big_button(ui, Icon::Back, t.inst_close, None, Kind::Normal, vec2(150.0, 44.0), true).clicked();
+                        start = w::big_button(ui, Icon::Download, t.inst_start, None, Kind::Primary, vec2(200.0, 44.0), ready).clicked();
+                        close = w::big_button(ui, Icon::Back, t.cancel, None, Kind::Normal, vec2(150.0, 44.0), true).clicked();
                     });
+                    return;
+                };
+                let failed = state.result.as_ref().and_then(|r| r.as_ref().err());
+                for step in Step::ALL {
+                    ui_install_step(ui, t, step, state, failed.map(|f| f.step));
                 }
-            }
+                match &state.result {
+                    None => {
+                        if state.step == Step::Allow {
+                            w::banner(ui, Tone::Accent, Icon::Tv, t.inst_look_tv, &[]);
+                        } else if state.step == Step::Install {
+                            ui.add(egui::Label::new(RichText::new(t.inst_protect).small().color(p.weak)).wrap());
+                        }
+                        close = w::big_button(ui, Icon::Back, t.cancel, None, Kind::Normal, vec2(150.0, 44.0), true).clicked();
+                    }
+                    Some(Ok(adb_off)) => {
+                        let mut lines = vec![t.inst_done];
+                        if !adb_off {
+                            lines.push(t.inst_adb_on);
+                        }
+                        w::banner(ui, Tone::Good, Icon::Check, t.inst_done_title, &lines);
+                        close = w::big_button(ui, Icon::Check, t.inst_finish, None, Kind::Primary, vec2(150.0, 44.0), true).clicked();
+                    }
+                    Some(Err(f)) => {
+                        let (title, lines) = install_problem(f.problem, t);
+                        let tone = if f.problem == Problem::NeedsPairing { Tone::Accent } else { Tone::Bad };
+                        w::banner(ui, tone, if tone == Tone::Bad { Icon::Warn } else { Icon::Lock }, title, &lines);
+                        pair = matches!(f.problem, Problem::NeedsPairing | Problem::WrongCode | Problem::NoPairPort);
+                        let mut ready = true;
+                        if f.problem == Problem::NoAdb {
+                            ui_how_to_enable(ui, t);
+                        } else if pair {
+                            ready = ui_pairing(ui, t, dialog, f.problem == Problem::NoPairPort);
+                        } else if f.problem == Problem::NoConnectPort {
+                            let tv = tv_install::parse_tv_ip(&dialog.ip).unwrap_or(std::net::Ipv4Addr::UNSPECIFIED);
+                            ready = ui_address(ui, t, t.inst_connect_at, &mut dialog.connect_at, tv) && !dialog.connect_at.trim().is_empty();
+                        }
+                        if dialog.name.is_none() && matches!(f.problem, Problem::NoAdb | Problem::NeedsPairing | Problem::NoPairPort) {
+                            // A wrong address looks like debugging being off: let it be fixed here.
+                            ready &= ui_tv_ip(ui, t, &mut dialog.ip, Some(&found));
+                        }
+                        egui::CollapsingHeader::new(RichText::new(t.details).small()).id_salt("install-detail").show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&f.detail).monospace()).wrap());
+                        });
+                        ui.horizontal(|ui| {
+                            let (icon, label) = if pair { (Icon::Lock, t.inst_pair_start) } else { (Icon::Refresh, t.inst_retry) };
+                            start = w::big_button(ui, icon, label, None, Kind::Primary, vec2(190.0, 44.0), ready).clicked();
+                            close = w::big_button(ui, Icon::Back, t.inst_close, None, Kind::Normal, vec2(150.0, 44.0), true).clicked();
+                        });
+                    }
+                }
+            });
         });
         // Clicking outside / Esc closes only while nothing is running.
         if modal.should_close() && !dialog.job.as_ref().is_some_and(|j| j.running()) {
@@ -1784,6 +1823,7 @@ impl NanoApp {
 impl eframe::App for NanoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.window_h = ui.max_rect().height();
         self.handle_tray(&ctx);
         self.refresh();
         self.watch_cast();
@@ -1866,9 +1906,13 @@ fn ui_get_app(ui: &mut egui::Ui, t: &Tr, hint: bool) -> bool {
     by_ip
 }
 
-/// The TV's IP address for installing by address; true when it reads as one.
-fn ui_tv_ip(ui: &mut egui::Ui, t: &Tr, text: &mut String) -> bool {
+/// The TV's IP address for installing by address, with the TVs `found` on the LAN as
+/// buttons that fill it in; true when it reads as an address.
+fn ui_tv_ip(ui: &mut egui::Ui, t: &Tr, text: &mut String, found: Option<&[FoundTv]>) -> bool {
     let p = w::pal(ui);
+    if let Some(found) = found {
+        ui_found_tvs(ui, t, text, found);
+    }
     let ok = tv_install::parse_tv_ip(text).is_some();
     let bad = !ok && !text.trim().is_empty();
     ui.label(RichText::new(t.inst_ip_label).strong());
@@ -1879,6 +1923,33 @@ fn ui_tv_ip(ui: &mut egui::Ui, t: &Tr, text: &mut String) -> bool {
     ui.add(edit);
     ui.add(egui::Label::new(RichText::new(t.inst_ip_where).small().color(p.weak)).wrap());
     ok
+}
+
+/// TVs the finder sees: name, address and whether debugging is on; a click picks one.
+fn ui_found_tvs(ui: &mut egui::Ui, t: &Tr, text: &mut String, found: &[FoundTv]) {
+    let p = w::pal(ui);
+    if found.is_empty() {
+        ui.horizontal(|ui| {
+            w::radar(ui, 22.0);
+            ui.label(RichText::new(t.inst_finding).color(p.weak));
+        });
+        return;
+    }
+    ui.label(RichText::new(t.inst_found).strong()).on_hover_text(t.inst_found_tip);
+    let picked = tv_install::parse_tv_ip(text);
+    for tv in found.iter().take(6) {
+        let state = if tv.adb { t.inst_found_ready } else { t.inst_found_off };
+        let label = match &tv.name {
+            Some(name) => format!("{name}  ·  {}  ·  {state}", tv.ip),
+            None => format!("{}  ·  {state}", tv.ip),
+        };
+        let color = if tv.adb { p.green } else { p.weak };
+        let mut current = picked;
+        let r = ui.selectable_value(&mut current, Some(tv.ip), RichText::new(label).color(color)).on_hover_text(t.inst_found_tip);
+        if r.clicked() {
+            *text = tv.ip.to_string();
+        }
+    }
 }
 
 /// The three things to turn on on the TV before installing over the network.
@@ -2307,8 +2378,9 @@ fn audio_supported() -> bool {
     true
 }
 
-/// "TV only / TV and computer" under Sound: muting the speakers is done on Windows only.
-const SPEAKER_CHOICE: bool = cfg!(windows);
+/// "TV only / TV and computer / Computer only" under Sound: muting the speakers is done on
+/// Windows and macOS (Linux keeps the on / off switch).
+const SPEAKER_CHOICE: bool = cfg!(any(windows, target_os = "macos"));
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn audio_supported() -> bool {

@@ -28,6 +28,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 ring = "0.17"
 curve25519-dalek = "4"
 mdns-sd = "0.21"
+# Finding Android TVs for installing: this computer's subnets (already used by mdns-sd).
+if-addrs = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 nanocast-win.workspace = true

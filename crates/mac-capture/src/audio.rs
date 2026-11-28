@@ -19,17 +19,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _, Result};
-use log::{info, warn};
+use log::{debug, info, warn};
 use nanocast_core::audio::{to_stereo, AudioEncoder, Resampler};
 use nanocast_core::protocol::{AUDIO_BITRATE, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE};
 use objc2_core_audio_types::{
-    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatLinearPCM, AudioBuffer,
-    AudioStreamBasicDescription,
+    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatLinearPCM, AudioStreamBasicDescription,
 };
-use objc2_core_foundation::CFRetained;
 use objc2_core_media::{
-    kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, CMAudioFormatDescriptionGetStreamBasicDescription,
-    CMBlockBuffer, CMSampleBuffer,
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer,
 };
 
 /// Low complexity keeps the encoder at a fraction of one core (same as Windows).
@@ -38,8 +35,6 @@ pub const OPUS_COMPLEXITY: i32 = 3;
 const SILENCE_AFTER: Duration = Duration::from_millis(60);
 /// Samples queued between the capture callback and the encoder beyond this are dropped.
 const MAX_PENDING_MS: usize = 100;
-/// SCK delivers planar float, one buffer per channel; 8 covers any layout.
-const MAX_BUFFERS: usize = 8;
 
 /// Counters shared with the session (stats) and the GUI (same fields as Windows).
 #[derive(Debug, Default)]
@@ -62,6 +57,11 @@ struct TapState {
     interleaved: Vec<f32>,
     stereo: Vec<f32>,
     warned: bool,
+    /// Debug log every few seconds: buffers converted / failed and the loudest sample.
+    ok: u64,
+    failed: u64,
+    peak: f32,
+    report_at: Option<Instant>,
 }
 
 /// The capture-side end of the audio path; see the module docs.
@@ -73,23 +73,19 @@ pub struct AudioTap {
     format: Mutex<Option<String>>,
 }
 
-/// `AudioBufferList` with room for `MAX_BUFFERS` buffers (the C struct is variable-length).
-#[repr(C)]
-struct BufferList {
-    number_buffers: u32,
-    buffers: [AudioBuffer; MAX_BUFFERS],
-}
-
 impl AudioTap {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    fn connect(&self, tx: SyncSender<Vec<f32>>) {
+    /// Starts forwarding converted sound (interleaved stereo f32 at 48 kHz) to `tx`.
+    /// One consumer at a time: `AudioSender` here, or the Google Cast sound clock.
+    pub fn connect(&self, tx: SyncSender<Vec<f32>>) {
         *self.tx.lock().unwrap() = Some(tx);
     }
 
-    fn disconnect(&self) {
+    /// Stops forwarding; the consumer's receiver then ends.
+    pub fn disconnect(&self) {
         self.tx.lock().unwrap().take();
     }
 
@@ -101,7 +97,22 @@ impl AudioTap {
     pub(crate) fn push(&self, sample: &CMSampleBuffer) {
         let Some(tx) = self.tx.lock().unwrap().clone() else { return };
         let mut st = self.state.lock().unwrap();
-        match unsafe { convert(sample, &mut st, &self.format) } {
+        let result = unsafe { convert(sample, &mut st, &self.format) };
+        match &result {
+            Ok(Some(chunk)) => {
+                st.ok += 1;
+                st.peak = chunk.iter().fold(st.peak, |m, x| m.max(x.abs()));
+            }
+            Ok(None) => {}
+            Err(_) => st.failed += 1,
+        }
+        if st.report_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+            if st.report_at.is_some() {
+                debug!("audio tap: {} buffers ok, {} failed, peak {:.3}", st.ok, st.failed, st.peak);
+            }
+            (st.ok, st.failed, st.peak, st.report_at) = (0, 0, 0.0, Some(Instant::now()));
+        }
+        match result {
             Ok(Some(chunk)) => {
                 // Full queue = encoder thread stalled; drop rather than block SCK.
                 let _ = tx.try_send(chunk);
@@ -144,46 +155,32 @@ unsafe fn convert(sample: &CMSampleBuffer, st: &mut TapState, format: &Mutex<Opt
         }
     }
 
-    let mut list: BufferList = std::mem::zeroed();
-    let mut block: *mut CMBlockBuffer = std::ptr::null_mut();
-    let status = sample.audio_buffer_list_with_retained_block_buffer(
-        std::ptr::null_mut(),
-        (&mut list as *mut BufferList).cast(),
-        std::mem::size_of::<BufferList>(),
-        None,
-        None,
-        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-        &mut block,
-    );
-    if status != 0 {
-        bail!("CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer failed ({status})");
+    // Read the samples straight from the sample buffer's data block.
+    // CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer fails on every SCK buffer
+    // on macOS 26 with kCMSampleBufferError_ArrayTooSmall (-12737), even with a list far
+    // larger than the size it asks for. The block holds the planes back to back when
+    // planar (left frames, then right frames), else interleaved frames.
+    let block = sample.data_buffer().context("audio sample has no data buffer")?;
+    let len = block.data_length();
+    let want = frames * channels * 4;
+    if len < want {
+        bail!("short audio data block ({len} B for {frames} frames x {channels} ch)");
     }
-    // Keeps the sample memory alive while we read it; released at the end of scope.
-    let _block = NonNull::new(block).map(|b| CFRetained::from_raw(b));
-    let buffers = &list.buffers[..(list.number_buffers as usize).min(MAX_BUFFERS)];
+    let mut raw = vec![0f32; frames * channels];
+    let dest = NonNull::new(raw.as_mut_ptr().cast::<std::ffi::c_void>()).context("audio buffer")?;
+    let status = block.copy_data_bytes(0, want, dest);
+    if status != 0 {
+        bail!("CMBlockBufferCopyDataBytes failed ({status})");
+    }
 
     st.interleaved.clear();
-    st.interleaved.reserve(frames * channels);
     if planar {
-        let planes: Vec<&[f32]> = buffers
-            .iter()
-            .map(|b| {
-                let n = (b.mDataByteSize as usize / 4).min(frames);
-                if b.mData.is_null() { &[][..] } else { std::slice::from_raw_parts(b.mData as *const f32, n) }
-            })
-            .collect();
-        if planes.len() < channels || planes.iter().any(|p| p.len() < frames) {
-            bail!("short planar audio buffer ({} planes for {channels} ch)", planes.len());
-        }
+        st.interleaved.reserve(frames * channels);
         for i in 0..frames {
-            st.interleaved.extend(planes[..channels].iter().map(|p| p[i]));
+            st.interleaved.extend((0..channels).map(|c| raw[c * frames + i]));
         }
     } else {
-        let b = buffers.first().context("empty AudioBufferList")?;
-        let n = (b.mDataByteSize as usize / 4).min(frames * channels);
-        if !b.mData.is_null() {
-            st.interleaved.extend_from_slice(std::slice::from_raw_parts(b.mData as *const f32, n));
-        }
+        st.interleaved.extend_from_slice(&raw);
     }
 
     st.stereo.clear();
@@ -257,7 +254,9 @@ fn run(addr: SocketAddr, tap: &AudioTap, stop: &AtomicBool, counters: &AudioCoun
     counters.running.store(true, Ordering::Relaxed);
     info!("audio (ScreenCaptureKit) -> {addr}");
 
-    let mut encoder = AudioEncoder::new(AUDIO_BITRATE, OPUS_COMPLEXITY)?;
+    // Numbering continues across off/on within a cast (`packets` is per cast), as on Windows.
+    let first_seq = counters.packets.load(Ordering::Relaxed) as u32;
+    let mut encoder = AudioEncoder::starting_at(AUDIO_BITRATE, OPUS_COMPLEXITY, first_seq)?;
     let frame = Duration::from_millis(AUDIO_FRAME_MS as u64);
     let max_pending = AUDIO_SAMPLE_RATE as usize * 2 * MAX_PENDING_MS / 1000;
     let mut send_err_logged = false;

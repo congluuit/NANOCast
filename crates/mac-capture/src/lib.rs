@@ -26,6 +26,8 @@ pub mod session;
 #[cfg(target_os = "macos")]
 pub mod sources;
 #[cfg(target_os = "macos")]
+pub mod speaker;
+#[cfg(target_os = "macos")]
 pub mod vt_encoder;
 
 /// Same path as on Windows so the GUI code is shared (`mf_encoder::hw_encoder_names()`).

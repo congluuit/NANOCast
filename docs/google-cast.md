@@ -4,6 +4,10 @@
 **Chromecast built-in / Google TV / Android TV** hoặc cắm dongle Chromecast đều nhận được hình,
 **không phải cài gì trên TV**. Trễ hơn receiver riêng của NANOCast, nhưng chạy ngay.
 
+Chạy trên **Windows và macOS** (Linux chưa có). Trên Mac, Chrome cast được mà NANOCast báo lỗi
+là chuyện của các bản trước 2026-11: nay macOS dùng cùng đường B / đường A như Windows, chỉ khác
+phần chụp màn hình và mã hoá (xem mục "macOS" bên dưới).
+
 So với nút "Truyền màn hình" có sẵn trong Chrome: NANOCast gửi **1080p 60 khung/s** (Chrome:
 1080p30 hoặc thấp hơn), bitrate mặc định **12 Mbps** (Chrome khoảng 5 Mbps), dùng encoder phần
 cứng không có B-frame, chia gói RTP đều theo tốc độ đường truyền (không dồn cả khung một lúc),
@@ -12,7 +16,7 @@ và tự giữ hình ổn định khi màn hình đứng yên (khung lặp mỗi
 ## Cách hoạt động
 
 ```
-nanocast.exe ──mDNS _googlecast._tcp──▶ tìm TV (TXT fn = tên, md = model, id)
+nanocast ─────mDNS _googlecast._tcp──▶ tìm TV (TXT fn = tên, md = model, id)
      │
      ├─ TLS tới TV:8009, khung = u32 big-endian + protobuf CastMessage (cast_channel.proto)
      │    tp.connection CONNECT/CLOSE · tp.heartbeat PING/PONG 5 s · receiver LAUNCH/STOP/GET_STATUS
@@ -30,10 +34,16 @@ nanocast.exe ──mDNS _googlecast._tcp──▶ tìm TV (TXT fn = tên, md = m
 - `CastSession::start` thử đường B; nếu TV không mở được ứng dụng mirroring, không trả
   ANSWER, hoặc không gửi RTCP nào trong 5 s sau khi nhận hình thì dừng ứng dụng đó và chuyển
   sang đường A. Ép một đường bằng `NANOCAST_CAST_MODE=mirroring` hoặc `media`.
-- Hình: capture WGC + chuyển NV12 trên GPU + Media Foundation H.264 (Main, CBR, không B-frame)
-  lấy từ `nanocast-win`. Keyframe: đường A ít nhất mỗi 1 s (trình phát cần keyframe để bắt đầu);
+- Kích thước gửi đi tối đa 1920×1080, giữ tỉ lệ màn hình (`CastConfig::capped`, `MAX_SIZE`):
+  Retina 2880×1800 thành 1728×1080, màn 4K thành 1920×1080. Chrome cũng chỉ mirror tối đa 1080p.
+- Mirroring ở trên 30 khung/s mà TV từ chối (lỗi OFFER/ANSWER hoặc không có RTCP) thì thử lại
+  một lần ở 30 khung/s rồi mới chuyển sang đường A. GUI hiện đã gửi tối đa 30 khung/s.
+- Hình trên Windows: capture WGC + chuyển NV12 trên GPU + Media Foundation H.264 (Main, CBR,
+  không B-frame) lấy từ `nanocast-win`. Trên macOS: ScreenCaptureKit + VideoToolbox lấy từ
+  `nanocast-mac` (`video_mac.rs`). Keyframe: đường A ít nhất mỗi 1 s (trình phát cần keyframe để bắt đầu);
   đường B mỗi 2 s, hoặc ngay khi TV báo mất hình (PLI, checkpoint đứng yên).
-- Tiếng: WASAPI loopback (cpal). Thời điểm của từng khối âm thanh do đồng hồ của phiên quyết
+- Tiếng: WASAPI loopback (cpal) trên Windows; trên macOS là tiếng hệ thống do ScreenCaptureKit
+  tap ngay trong stream hình (`AudioTap`, macOS 13+). Thời điểm của từng khối âm thanh do đồng hồ của phiên quyết
   định (không theo card âm thanh), nên dòng thời gian không bao giờ dừng khi máy im lặng; tắt
   tiếng = gửi khối im lặng. Đường A: AAC-LC 48 kHz stereo 160 kbps (bộ mã hoá AAC có sẵn trong
   Windows qua Media Foundation). Đường B: Opus 20 ms 128 kbps.
@@ -60,13 +70,50 @@ nanocast.exe ──mDNS _googlecast._tcp──▶ tìm TV (TXT fn = tên, md = m
   đó keyframe chỉ được gửi khi TV yêu cầu).
 - Cast session bắt đầu với `audio: false` thì đường A không có track âm thanh; bật lại giữa
   chừng không có tác dụng cho tới lần cast sau. Bắt đầu với âm thanh rồi tắt thì ổn (gửi im lặng).
-- Chỉ có trên Windows (cần `nanocast-win`); macOS/Linux trả lỗi rõ ràng.
+- Windows và macOS. Linux trả lỗi "chưa hỗ trợ" (GUI hiện thông báo cài app NANOCast lên TV).
+- macOS: đường A **chưa có tiếng** (chưa nối bộ mã hoá AAC của AudioToolbox); thông báo trạng
+  thái ghi rõ điều này. Đường B có tiếng Opus như Windows.
 - Không xác thực thiết bị (device auth): bỏ qua kiểm tra chứng chỉ TLS tự ký của TV. Trên mạng
   LAN, kẻ giả làm "TV" cũng chỉ nhận được hình mà người dùng đã chọn cast tới nó.
 - Loa thông minh (Nest Mini…) xuất hiện trong danh sách nhưng không có màn hình: mirroring báo
   `LAUNCH_ERROR`, đường A báo `LOAD_FAILED`. GUI nên lọc theo model hoặc hiện thông báo đó.
 
-## Đã / chưa kiểm chứng (2026-10-20)
+## macOS
+
+Crate dùng lại nguyên phần không phụ thuộc nền tảng (`channel`, `mirror`, `fmp4`, `http`,
+`discovery`) và cùng `session.rs` với Windows (trước đây tên `winsession.rs`). Phần riêng:
+
+| | Windows | macOS |
+|---|---|---|
+| Hình | `video.rs`: WGC + NV12 + Media Foundation H.264 | `video_mac.rs`: ScreenCaptureKit (NV12, scale trên GPU) + VideoToolbox H.264 |
+| Khung lặp khi màn hình đứng yên | mỗi 250 ms | mỗi 250 ms (gửi lại CVPixelBuffer cuối) |
+| Tiếng | `sound.rs` WASAPI loopback | `sound.rs` đọc `AudioTap` của stream hình (macOS 13+) |
+| AAC (đường A) | Media Foundation (`aac.rs`) | chưa có, đường A không có tiếng |
+| `SourceSpec::Monitor(0)` | màn hình chính | màn hình chính (`CGMainDisplayID`) |
+| `SourceSpec::Monitor(n)` | `MonitorInfo::index` của `nanocast_win` | `MonitorInfo::index` của `nanocast_mac` (thứ tự display của ScreenCaptureKit, từ 1) |
+| `SourceSpec::Window(id)` | HWND | CGWindowID |
+
+Quyền: cần **Ghi màn hình** (Screen Recording) như khi cast tới receiver NANOCast; thiếu quyền thì
+lỗi "không tìm thấy màn hình nào (NANOCast đã có quyền Ghi màn hình chưa?)". Đường A cần TV tải
+được `http://<ip-Mac>:47900/live.mp4`: nếu Tường lửa macOS bật, hãy cho NANOCast nhận kết nối
+đến. Đường B không cần mở cổng.
+
+## Đã / chưa kiểm chứng (macOS, 2026-11-28)
+
+Đã kiểm chứng trên Mac (Apple Silicon, macOS 26, Rust 1.100):
+- `cargo build` và `cargo test` cho `nanocast-cast` (18 test, thêm test giới hạn 1080p),
+  `nanocast-mac`, `nanocast` (GUI). `cargo build --workspace --exclude spike-win` và
+  `cargo test --workspace --exclude spike-win --exclude nanocast-win` sạch (hai crate đó chỉ
+  build được trên Windows: `spike-win` phụ thuộc `windows-capture` không điều kiện, các example
+  của `nanocast-win` không có `cfg(windows)`).
+- `cast_preview` chạy được tới bước chụp màn hình; từ terminal không có quyền Ghi màn hình nên
+  dừng với đúng thông báo lỗi tiếng Việt.
+
+Chưa kiểm chứng: hình và tiếng thật trên TV từ Mac (cả hai đường), chạy trong `.app` có quyền
+Ghi màn hình, việc giữ một CVPixelBuffer để lặp khung có làm ScreenCaptureKit rớt khung không
+(`queueDepth` 3; nếu fps thấp thì tăng `QUEUE_DEPTH` trong `nanocast-mac`).
+
+## Đã / chưa kiểm chứng (Windows, 2026-10-20)
 
 Đã kiểm chứng:
 - `cargo build --release -p nanocast-cast`, `cargo test -p nanocast-cast` (17 test: protobuf
@@ -103,9 +150,12 @@ cargo run --release -p nanocast-cast --example cast_preview -- 120
 ```
 
 ```bash
-cargo run --release -p nanocast-cast --example cast_tv -- "Tên TV" 60
+cargo run --release -p nanocast-cast --example cast_tv -- "Tên TV" 60 --fps=30
 ```
+
+Trên Mac, chạy từ terminal thì quyền Ghi màn hình thuộc về ứng dụng terminal: bật quyền đó cho
+Terminal (hoặc iTerm) rồi mở lại terminal trước khi thử `cast_preview` / `cast_tv`.
 
 Biến môi trường: `NANOCAST_CAST_MODE=mirroring|media` (ép đường), `NANOCAST_CAST_DELAY_MS`
 (độ trễ phát đề nghị cho mirroring, mặc định 300), `NANOCAST_CAST_MUTE=1` (bắt đầu với âm thanh
-tắt, để thử trên loa), `NANOCAST_CONVERT=cpu` (chuyển NV12 trên CPU).
+tắt, để thử trên loa), `NANOCAST_CONVERT=cpu` (chuyển NV12 trên CPU, chỉ Windows).

@@ -1,6 +1,6 @@
 //! Casts the primary monitor to a Google Cast device for a while, printing stats.
 //!
-//!     cargo run --release -p nanocast-cast --example cast_tv -- [name-or-ip] [seconds]
+//!     cargo run --release -p nanocast-cast --example cast_tv -- [name-or-ip] [seconds] [--fps=30]
 //!
 //! `NANOCAST_CAST_MODE=mirroring|media` forces a path.
 
@@ -12,7 +12,8 @@ fn main() -> anyhow::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let secs = args.iter().find_map(|a| a.parse::<u64>().ok()).unwrap_or(30);
-    let want = args.iter().find(|a| a.parse::<u64>().is_err()).cloned();
+    let fps = args.iter().find_map(|a| a.strip_prefix("--fps=")?.parse::<u32>().ok());
+    let want = args.iter().find(|a| a.parse::<u64>().is_err() && !a.starts_with("--")).cloned();
     let devices = nanocast_cast::discover(Duration::from_secs(3))?;
     let device = devices
         .into_iter()
@@ -20,7 +21,11 @@ fn main() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no Google Cast device found"))?;
     println!("casting to {} ({}, {})", device.name, device.model, device.addr);
     let t = Instant::now();
-    let session = CastSession::start(device, CastConfig::default(), SourceSpec::Monitor(0))?;
+    let mut cfg = CastConfig::default();
+    if let Some(fps) = fps {
+        cfg.fps = fps;
+    }
+    let session = CastSession::start(device, cfg, SourceSpec::Monitor(0))?;
     println!("started in {:.1} s", t.elapsed().as_secs_f32());
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {

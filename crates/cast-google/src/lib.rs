@@ -8,8 +8,12 @@
 //! - `proto` + `channel`: Cast v2 (TLS 8009, protobuf `CastMessage`, JSON namespaces);
 //! - `mirror`: path B, Cast Streaming like Chrome's mirroring (default);
 //! - `fmp4` + `http`: path A, live fMP4 served to the Default Media Receiver (fallback);
-//! - Windows only: `video` (nanocast-win capture + H.264), `sound` (WASAPI loopback),
-//!   `aac` (Media Foundation AAC), `winsession` (wiring).
+//! - `session` (wiring, Windows and macOS), `sound` (system sound on the wall clock);
+//! - Windows: `video` (nanocast-win capture + H.264), WASAPI loopback in `sound`, `aac`
+//!   (Media Foundation AAC);
+//! - macOS: `video_mac` (nanocast-mac ScreenCaptureKit + VideoToolbox H.264, the system
+//!   sound tap of the same stream); no AAC encoder yet, so path A has no sound there.
+//! - Linux: not wired up, `CastSession::start` returns an error.
 //!
 //! Compared with the cast built into Chrome, NANOCast sends 1080p at 60 fps and a higher
 //! bitrate from the hardware encoder, with no B-frames and paced packets.
@@ -28,16 +32,28 @@ pub mod proto;
 
 #[cfg(windows)]
 mod aac;
-#[cfg(windows)]
+/// Track parameters only: macOS has no AAC encoder wired up yet (path A sends no sound).
+#[cfg(target_os = "macos")]
+mod aac {
+    pub const SAMPLE_RATE: u32 = 48_000;
+    pub const CHANNELS: u16 = 2;
+    pub const BITRATE: u32 = 160_000;
+}
+#[cfg(any(windows, target_os = "macos"))]
+mod frame;
+#[cfg(any(windows, target_os = "macos"))]
+mod session;
+#[cfg(any(windows, target_os = "macos"))]
 mod sound;
 #[cfg(windows)]
 mod video;
-#[cfg(windows)]
-mod winsession;
+#[cfg(target_os = "macos")]
+#[path = "video_mac.rs"]
+mod video;
 
-/// Path A on this PC only (no TV): the live fMP4 stream for a browser, for testing.
-#[cfg(windows)]
-pub use winsession::Preview;
+/// Path A on this computer only (no TV): the live fMP4 stream for a browser, for testing.
+#[cfg(any(windows, target_os = "macos"))]
+pub use session::Preview;
 
 /// A Google Cast receiver found on the LAN (`_googlecast._tcp.local.`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +86,27 @@ impl Default for CastConfig {
     }
 }
 
+/// Largest picture sent to a Cast receiver. Chrome mirrors at most 1080p, and a Retina Mac
+/// or 4K monitor would otherwise offer a size many TVs refuse.
+pub const MAX_SIZE: (u32, u32) = (1920, 1080);
+
+impl CastConfig {
+    /// The same aspect ratio fitted into `MAX_SIZE` (never upscaled), even sizes.
+    pub fn capped(mut self) -> Self {
+        let (w, h) = (self.width.max(2), self.height.max(2));
+        let (mw, mh) = MAX_SIZE;
+        let (w, h) = if w <= mw && h <= mh {
+            (w, h)
+        } else if w as u64 * mh as u64 >= mw as u64 * h as u64 {
+            (mw, (mw as u64 * h as u64 / w as u64) as u32)
+        } else {
+            ((mh as u64 * w as u64 / h as u64) as u32, mh)
+        };
+        (self.width, self.height) = ((w & !1).max(2), (h & !1).max(2));
+        self
+    }
+}
+
 /// Which Cast path is in use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastMode {
@@ -99,8 +136,8 @@ pub fn discover(timeout: Duration) -> Result<Vec<CastDevice>> {
 /// pipeline (nanocast-win / -mac / -linux); this crate owns transport and receiver control.
 pub struct CastSession {
     device: CastDevice,
-    #[cfg(windows)]
-    inner: winsession::Session,
+    #[cfg(any(windows, target_os = "macos"))]
+    inner: session::Session,
 }
 
 impl CastSession {
@@ -112,15 +149,15 @@ impl CastSession {
     /// falls back to the Default Media Receiver (`NANOCAST_CAST_MODE=mirroring|media`
     /// forces one). Errors are in Vietnamese, meant for the user.
     pub fn start(device: CastDevice, config: CastConfig, source: SourceSpec) -> Result<Self> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            let inner = winsession::Session::start(&device, config, source)?;
+            let inner = session::Session::start(&device, config.capped(), source)?;
             Ok(Self { device, inner })
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (config, source);
-            anyhow::bail!("Cast tới Chromecast hiện chỉ có trên Windows ({})", device.name)
+            anyhow::bail!("Cast tới Chromecast chưa hỗ trợ trên Linux ({})", device.name)
         }
     }
 
@@ -132,22 +169,22 @@ impl CastSession {
     /// player never stalls; a cast started with `audio: false` has no sound track at all on
     /// the media path.
     pub fn set_audio(&mut self, on: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.inner.set_audio(on);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = on;
     }
 
     pub fn stats(&self) -> CastStats {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.inner.stats();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         CastStats::default()
     }
 
     /// Stops streaming and closes the receiver app on the TV.
     pub fn stop(self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let mut s = self;
             s.inner.stop();
@@ -158,9 +195,31 @@ impl CastSession {
 /// What to capture, in platform-neutral terms (the platform crate resolves it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceSpec {
-    /// Monitor by index, 0 = primary; n >= 1 = the one-based index of
-    /// `nanocast_win::sources::list_monitors` (`MonitorInfo::index`).
+    /// Monitor by index, 0 = primary; n >= 1 = the one-based index of the platform's
+    /// `sources::list_monitors` (`MonitorInfo::index`, nanocast-win or nanocast-mac).
     Monitor(usize),
     /// Window by its native handle (HWND on Windows, CGWindowID on macOS, XID on Linux).
     Window(u64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn size(w: u32, h: u32) -> (u32, u32) {
+        let c = CastConfig { width: w, height: h, ..Default::default() }.capped();
+        (c.width, c.height)
+    }
+
+    #[test]
+    fn capped_to_1080p() {
+        assert_eq!(size(1920, 1080), (1920, 1080));
+        assert_eq!(size(1366, 768), (1366, 768));
+        // Retina MacBooks and a 4K monitor.
+        assert_eq!(size(2880, 1800), (1728, 1080));
+        assert_eq!(size(3024, 1964), (1662, 1080));
+        assert_eq!(size(3840, 2160), (1920, 1080));
+        // Ultrawide is limited by the width.
+        assert_eq!(size(3440, 1440), (1920, 802));
+    }
 }
